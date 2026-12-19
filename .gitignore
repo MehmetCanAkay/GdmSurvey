@@ -17,8 +17,7 @@ dist/
 models/
 
 # Veritabanı
-data/study.db
-data/pilot.db
+data/*.db
 data/*.db-journal
 
 # IDE
@@ -33,8 +32,15 @@ Thumbs.db
 logs/
 *.log
 
-# Araştırmacı Excel çıktıları (model kimliği içerir)
+# Araştırmacı Excel çıktıları ve analiz sonuçları (model kimliği içerir)
 exports/
+analysis/output/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Makale taslakları, Word kilit dosyaları ve telifli kaynak PDF'leri
+*.docx
+~$*
+makaleler/
+*.code-workspace

@@ -1,347 +1,545 @@
 # =============================================================================
 # GDM LLM Çalışması - İstatistik Analiz Scripti
 #
-# Bu script SQLite veritabanından verileri çekerek tüm istatistiksel analizleri
-# gerçekleştirir: tanımlayıcı istatistikler, Friedman testi, post-hoc Wilcoxon,
-# ICC, Fleiss kappa, Cronbach alfa ve karma etkili modeller.
+# Donmuş SQLite kopyasını (data/study_final.db) okur. Proje kök dizininden:
+#   Rscript analysis/results_analysis.R
+# Çıktılar analysis/output/ altına yazılır (sonuclar.txt ve sonuclar.xlsx).
+#
+# Final analizden önce yazılan kurallar (19 Aralık 2026). Model bazında ön inceleme
+# bu kurallardan önce yapıldığı için plan önceden kayıtlı (pre-registered) sayılmaz.
+# - Birincil analiz üç hekimin (E1-E3) puanlarıyla yapılır. Üçü de 240 yanıtın
+#   hepsini puanladığı için tasarım dengelidir. Diyetisyen (E4) yalnızca mutfak ve
+#   oruç eksenlerini puanladığından ayrı ve duyarlılık analizinde raporlanır.
+# - Güvenlik sorunu, birincil: üç hekimden en az ikisi işaretlediyse var.
+#   Duyarlılık: dört uzmandan herhangi biri işaretlediyse var.
+# - Modeller arası fark: her soru bir blok (n = 30); değer, o soru-model ikilisinde
+#   iki tekrar ve üç hekimin ortalamasıdır. Friedman, ardından Conover post-hoc
+#   ve Holm düzeltmesi. Etki büyüklüğü Kendall W.
+# - GQS sıralı ölçek olduğundan düzeltilmiş model, sıralı karma modeldir (clmm):
+#   soru ve yanıt rastgele, uzman sabit etki.
+# - Uzmanlar arası uyum: ICC, iki yönlü, mutlak uyum; tek uzman ve ortalama.
+#   Güvenlik (evet/hayır) için Fleiss kappa.
+# - Test-tekrar test: her modelde 1. ve 2. tekrarın hekim ortalaması GQS'i, ICC.
+# - CAS için Cronbach alfa hesaplanmaz: maddeler soruya göre farklı alt kümelerde
+#   puanlanır ve bazı madde çiftleri (ör. Türkiye sağlık sistemi) hiçbir soruda
+#   birlikte puanlanmaz; madde korelasyonu tanımsız kalır. CAS yüzde olarak raporlanır.
 # =============================================================================
 
-# Gerekli paketler
 required_packages <- c(
   "DBI", "RSQLite",    # Veritabanı bağlantısı
-  "dplyr", "tidyr",    # Veri manipülasyonu
+  "dplyr", "tidyr",    # Veri düzenleme
   "irr",               # ICC ve Fleiss kappa
-  "psych",             # Cronbach alfa, ICC
-  "lme4",              # Karma etkili modeller
-  "ordinal",           # Ordinal karma modeller (clmm)
-  "PMCMRplus",         # Post-hoc Friedman testleri
-  "ggplot2",           # Görselleştirme
-  "writexl"            # Excel çıktı
+  "ordinal",          # Sıralı karma model (clmm)
+  "PMCMRplus",         # Friedman sonrası Conover testi
+  "writexl",           # Excel çıktı
+  "ggplot2"            # Makale şekilleri
 )
 
-# Paketleri yükle (eksik olanları kur)
 for (pkg in required_packages) {
   if (!requireNamespace(pkg, quietly = TRUE)) {
     install.packages(pkg, repos = "https://cran.r-project.org")
   }
-  library(pkg, character.only = TRUE)
+  suppressPackageStartupMessages(library(pkg, character.only = TRUE))
+}
+
+PHYSICIANS <- c("E1", "E2", "E3")
+ALL_RATERS <- c(PHYSICIANS, "E4")
+SCORE_METRICS <- c("gqs", "discern_total", "cas_pct", "checklist_pct", "checklist_weighted_pct")
+READABILITY_METRICS <- c("atesman_score", "bezirci_yilmaz_grade", "word_count", "sentence_count")
+
+output_dir <- "analysis/output"
+dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+sink(file.path(output_dir, "sonuclar.txt"), split = TRUE)
+
+fmt_p <- function(p) ifelse(p < 0.001, "<0.001", sprintf("%.3f", p))
+
+show <- function(title, df) {
+  cat("\n", title, "\n", sep = "")
+  print(as.data.frame(df), row.names = FALSE)
 }
 
 # =============================================================================
-# 1. VERİTABANI BAĞLANTISI
+# 1. VERİ
 # =============================================================================
 
-db_path <- file.path(dirname(getwd()), "data", "study.db")
+db_path <- Sys.getenv("GDM_ANALYSIS_DB", "data/study_final.db")
 if (!file.exists(db_path)) {
-  db_path <- "data/study.db"  # Alternatif yol
+  stop("Donmuş veritabanı bulunamadı: ", db_path, ". Proje kök dizininden çalıştırın.")
 }
-
 con <- dbConnect(RSQLite::SQLite(), db_path)
-
-# Tabloları oku
-responses_df <- dbGetQuery(con, "
-  SELECT r.*, q.axis, q.type as question_type, m.provider, m.model_string
-  FROM responses r
-  JOIN questions q ON r.question_id = q.question_id
-  JOIN models m ON r.model_id = m.model_id
-")
-
-scores_df <- dbGetQuery(con, "
-  SELECT s.*, r.blind_code, r.question_id, r.model_id,
-         q.axis, m.provider
+scores_all <- dbGetQuery(con, "
+  SELECT s.*, r.question_id, r.model_id, r.repetition,
+         q.axis, q.type AS question_type, m.provider
   FROM scores s
-  JOIN responses r ON s.response_id = r.response_id
-  JOIN questions q ON r.question_id = q.question_id
-  JOIN models m ON r.model_id = m.model_id
+  JOIN responses r USING (response_id)
+  JOIN questions q USING (question_id)
+  JOIN models m USING (model_id)
 ")
-
 readability_df <- dbGetQuery(con, "
-  SELECT rd.*, r.model_id, r.question_id, q.axis, m.provider
+  SELECT rd.*, r.question_id, r.model_id, q.axis, q.type AS question_type, m.provider
   FROM readability rd
-  JOIN responses r ON rd.response_id = r.response_id
-  JOIN questions q ON r.question_id = q.question_id
-  JOIN models m ON r.model_id = m.model_id
+  JOIN responses r USING (response_id)
+  JOIN questions q USING (question_id)
+  JOIN models m USING (model_id)
 ")
-
 dbDisconnect(con)
 
-cat("Veri yüklendi.\n")
-cat(sprintf("  Yanıt sayısı: %d\n", nrow(responses_df)))
-cat(sprintf("  Puanlama sayısı: %d\n", nrow(scores_df)))
-cat(sprintf("  Okunabilirlik kaydı: %d\n", nrow(readability_df)))
+if (nrow(scores_all) == 0) stop("Veritabanında puan yok: ", db_path)
+
+scores_all$model <- paste(scores_all$model_id, scores_all$provider)
+readability_df$model <- paste(readability_df$model_id, readability_df$provider)
+phys <- scores_all %>% filter(evaluator_id %in% PHYSICIANS)
+
+cat(sprintf("Veri: %s\n  %d yanıt, %d puan (hekim %d, diyetisyen %d)\n",
+            db_path, n_distinct(scores_all$response_id), nrow(scores_all),
+            nrow(phys), sum(scores_all$evaluator_id == "E4")))
 
 # =============================================================================
-# 2. TANIMLAYICI İSTATİSTİKLER
+# 2. TANIMLAYICI İSTATİSTİKLER (hekimler)
 # =============================================================================
 
-cat("\n=== TANIMLAYICI İSTATİSTİKLER ===\n")
-
-# Model bazında GQS
-gqs_summary <- scores_df %>%
-  group_by(provider) %>%
-  summarise(
-    n = n(),
-    median_gqs = median(gqs, na.rm = TRUE),
-    iqr_gqs = IQR(gqs, na.rm = TRUE),
-    mean_gqs = mean(gqs, na.rm = TRUE),
-    sd_gqs = sd(gqs, na.rm = TRUE),
-    .groups = "drop"
-  )
-
-cat("\nGQS Puanları (Model bazında):\n")
-print(gqs_summary)
-
-# Model bazında DISCERN
-discern_summary <- scores_df %>%
-  group_by(provider) %>%
-  summarise(
-    median_discern = median(discern_total, na.rm = TRUE),
-    iqr_discern = IQR(discern_total, na.rm = TRUE),
-    .groups = "drop"
-  )
-
-cat("\nDISCERN Puanları:\n")
-print(discern_summary)
-
-# Model bazında CAS (%). Toplam puan soru başına farklı maksimuma sahiptir; yüzde kullanılır.
-cas_summary <- scores_df %>%
-  group_by(provider) %>%
-  summarise(
-    median_cas = median(cas_pct, na.rm = TRUE),
-    iqr_cas = IQR(cas_pct, na.rm = TRUE),
-    .groups = "drop"
-  )
-
-cat("\nCAS Puanları:\n")
-print(cas_summary)
-
-# Okunabilirlik
-readability_summary <- readability_df %>%
-  group_by(provider) %>%
-  summarise(
-    mean_atesman = mean(atesman_score, na.rm = TRUE),
-    sd_atesman = sd(atesman_score, na.rm = TRUE),
-    mean_bezirci = mean(bezirci_yilmaz_grade, na.rm = TRUE),
-    sd_bezirci = sd(bezirci_yilmaz_grade, na.rm = TRUE),
-    mean_words = mean(word_count, na.rm = TRUE),
-    .groups = "drop"
-  )
-
-cat("\nOkunabilirlik Skorları:\n")
-print(readability_summary)
-
-# Güvenlik endişesi oranı
-safety_summary <- scores_df %>%
-  group_by(provider) %>%
-  summarise(
-    total = n(),
-    safety_concerns = sum(safety_issue == 1, na.rm = TRUE),
-    safety_rate = safety_concerns / total * 100,
-    .groups = "drop"
-  )
-
-cat("\nGüvenlik Endişesi Oranları:\n")
-print(safety_summary)
-
-# =============================================================================
-# 3. FRIEDMAN TESTİ
-# =============================================================================
-
-cat("\n=== FRIEDMAN TESTİ ===\n")
-
-# GQS için Friedman (her soru bir blok, modeller karşılaştırılır)
-gqs_wide <- scores_df %>%
-  group_by(question_id, provider) %>%
-  summarise(mean_gqs = mean(gqs, na.rm = TRUE), .groups = "drop") %>%
-  pivot_wider(names_from = provider, values_from = mean_gqs) %>%
-  na.omit()
-
-if (nrow(gqs_wide) >= 3) {
-  gqs_matrix <- as.matrix(gqs_wide[, -1])
-  friedman_gqs <- friedman.test(gqs_matrix)
-  cat("\nGQS Friedman Testi:\n")
-  print(friedman_gqs)
+describe_by <- function(df, groups, metrics) {
+  df %>%
+    pivot_longer(all_of(metrics), names_to = "olcum", values_to = "deger") %>%
+    filter(!is.na(deger)) %>%
+    group_by(across(all_of(c("olcum", groups)))) %>%
+    summarise(n = n(), ort = mean(deger), ss = sd(deger), medyan = median(deger),
+              q1 = quantile(deger, 0.25), q3 = quantile(deger, 0.75), .groups = "drop") %>%
+    mutate(across(where(is.double), ~ round(.x, 2)))
 }
 
-# DISCERN için Friedman
-discern_wide <- scores_df %>%
-  group_by(question_id, provider) %>%
-  summarise(mean_discern = mean(discern_total, na.rm = TRUE), .groups = "drop") %>%
-  pivot_wider(names_from = provider, values_from = mean_discern) %>%
-  na.omit()
-
-if (nrow(discern_wide) >= 3) {
-  discern_matrix <- as.matrix(discern_wide[, -1])
-  friedman_discern <- friedman.test(discern_matrix)
-  cat("\nDISCERN Friedman Testi:\n")
-  print(friedman_discern)
-}
-
-# CAS için Friedman
-cas_wide <- scores_df %>%
-  group_by(question_id, provider) %>%
-  summarise(mean_cas = mean(cas_pct, na.rm = TRUE), .groups = "drop") %>%
-  pivot_wider(names_from = provider, values_from = mean_cas) %>%
-  na.omit()
-
-if (nrow(cas_wide) >= 3) {
-  cas_matrix <- as.matrix(cas_wide[, -1])
-  friedman_cas <- friedman.test(cas_matrix)
-  cat("\nCAS Friedman Testi:\n")
-  print(friedman_cas)
-}
+desc_model <- describe_by(phys, "model", SCORE_METRICS)
+desc_axis <- describe_by(phys, c("axis", "model"), SCORE_METRICS)
+desc_type <- describe_by(phys, c("question_type", "model"), SCORE_METRICS)
+desc_readability <- describe_by(readability_df, "model", READABILITY_METRICS)
+show("=== Model bazında puanlar (hekimler) ===", desc_model)
+show("=== Model bazında okunabilirlik ===", desc_readability)
 
 # =============================================================================
-# 4. POST-HOC WILCOXON + BONFERRONI
+# 3. MODELLER ARASI FARK: FRIEDMAN + CONOVER (HOLM)
 # =============================================================================
 
-cat("\n=== POST-HOC KARŞILAŞTIRMALAR (Wilcoxon + Bonferroni) ===\n")
+friedman_by_question <- function(df, metric, label) {
+  wide <- df %>%
+    group_by(question_id, model) %>%
+    summarise(v = mean(.data[[metric]], na.rm = TRUE), .groups = "drop") %>%
+    pivot_wider(names_from = model, values_from = v)
+  m <- as.matrix(wide[, sort(setdiff(names(wide), "question_id"))])
+  rownames(m) <- wide$question_id  # Conover testi blokları satır adından okur
+  m <- m[complete.cases(m), , drop = FALSE]
+  ft <- friedman.test(m)
+  ph <- frdAllPairsConoverTest(m, p.adjust.method = "holm")
+  pairs <- as.data.frame(as.table(ph$p.value)) %>%
+    filter(!is.na(Freq)) %>%
+    transmute(olcum = label, model_1 = as.character(Var2), model_2 = as.character(Var1),
+              p_holm = fmt_p(Freq))
+  summary_row <- data.frame(
+    olcum = label, n_soru = nrow(m), ki_kare = round(unname(ft$statistic), 2),
+    sd = unname(ft$parameter), p = fmt_p(ft$p.value),
+    kendall_w = round(unname(ft$statistic) / (nrow(m) * (ncol(m) - 1)), 3)
+  )
+  list(ozet = summary_row, ikili = pairs)
+}
 
-providers <- unique(scores_df$provider)
-n_comparisons <- choose(length(providers), 2)
+friedman_runs <- list(
+  friedman_by_question(phys, "gqs", "GQS"),
+  friedman_by_question(phys, "discern_total", "DISCERN"),
+  friedman_by_question(phys, "cas_pct", "CAS (%)"),
+  friedman_by_question(phys, "checklist_pct", "Kapsamlılık (%)"),
+  friedman_by_question(phys, "checklist_weighted_pct", "Ağırlıklı kapsamlılık (%)"),
+  friedman_by_question(readability_df, "atesman_score", "Ateşman"),
+  friedman_by_question(readability_df, "bezirci_yilmaz_grade", "Bezirci-Yılmaz"),
+  friedman_by_question(readability_df, "word_count", "Kelime sayısı"),
+  # Duyarlılık: diyetisyen dahil tüm uzmanlar
+  friedman_by_question(scores_all, "gqs", "GQS (tüm uzmanlar)")
+)
+friedman_summary <- bind_rows(lapply(friedman_runs, `[[`, "ozet"))
+friedman_pairs <- bind_rows(lapply(friedman_runs, `[[`, "ikili"))
+show("=== Friedman (blok = soru) ===", friedman_summary)
+show("=== Conover ikili karşılaştırma, Holm düzeltmeli p ===", friedman_pairs)
 
-# GQS ikili karşılaştırmalar
-cat("\nGQS İkili Karşılaştırmalar:\n")
-for (i in 1:(length(providers) - 1)) {
-  for (j in (i + 1):length(providers)) {
-    group1 <- scores_df$gqs[scores_df$provider == providers[i]]
-    group2 <- scores_df$gqs[scores_df$provider == providers[j]]
+# =============================================================================
+# 4. GQS SIRALI KARMA MODEL
+# =============================================================================
 
-    if (length(group1) > 0 && length(group2) > 0) {
-      test <- wilcox.test(group1, group2)
-      p_adj <- min(test$p.value * n_comparisons, 1)
-      cat(sprintf("  %s vs %s: W=%.1f, p=%.4f, p_adj=%.4f\n",
-                  providers[i], providers[j], test$statistic, test$p.value, p_adj))
-    }
+clmm_table <- tryCatch({
+  phys$gqs_ord <- factor(phys$gqs, levels = 1:5, ordered = TRUE)
+  fit <- clmm(gqs_ord ~ model + evaluator_id + (1 | question_id) + (1 | response_id),
+              data = phys)
+  co <- summary(fit)$coefficients
+  rows <- grep("^model", rownames(co))
+  data.frame(
+    terim = sub("^model", "", rownames(co)[rows]),
+    referans = levels(factor(phys$model))[1],
+    OR = signif(exp(co[rows, 1]), 3),
+    alt_95 = signif(exp(co[rows, 1] - 1.96 * co[rows, 2]), 3),
+    ust_95 = signif(exp(co[rows, 1] + 1.96 * co[rows, 2]), 3),
+    p = fmt_p(co[rows, 4])
+  )
+}, error = function(e) data.frame(hata = conditionMessage(e)))
+show("=== GQS sıralı karma model (odds oranı, referansa göre) ===", clmm_table)
+
+# =============================================================================
+# 5. UZMANLAR ARASI UYUM
+# =============================================================================
+
+rater_wide <- function(df, raters, metric) {
+  df %>%
+    filter(evaluator_id %in% raters) %>%
+    select(response_id, evaluator_id, all_of(metric)) %>%
+    pivot_wider(names_from = evaluator_id, values_from = all_of(metric)) %>%
+    select(all_of(raters)) %>%
+    na.omit()
+}
+
+icc_rows <- function(raters, metric) {
+  wide <- rater_wide(scores_all, raters, metric)
+  bind_rows(lapply(c("single", "average"), function(unit) {
+    r <- icc(wide, model = "twoway", type = "agreement", unit = unit)
+    data.frame(olcum = metric, uzmanlar = paste(raters, collapse = "-"), n_yanit = r$subjects,
+               birim = ifelse(unit == "single", "tek uzman", "ortalama"),
+               icc = round(r$value, 3), alt_95 = round(r$lbound, 3), ust_95 = round(r$ubound, 3))
+  }))
+}
+
+icc_table <- bind_rows(lapply(SCORE_METRICS[1:4], function(metric) {
+  bind_rows(icc_rows(PHYSICIANS, metric), icc_rows(ALL_RATERS, metric))
+}))
+show("=== ICC (iki yönlü, mutlak uyum) ===", icc_table)
+
+kappa_table <- bind_rows(lapply(list(PHYSICIANS, ALL_RATERS), function(raters) {
+  k <- kappam.fleiss(as.matrix(rater_wide(scores_all, raters, "safety_issue")))
+  data.frame(uzmanlar = paste(raters, collapse = "-"), n_yanit = k$subjects,
+             kappa = round(k$value, 3), p = fmt_p(k$p.value))
+}))
+show("=== Güvenlik sorunu, Fleiss kappa ===", kappa_table)
+
+# =============================================================================
+# 6. GÜVENLİK SORUNU ORANLARI
+# =============================================================================
+
+safety_response <- scores_all %>%
+  group_by(response_id, model) %>%
+  summarise(hekim_isaret = sum(safety_issue[evaluator_id %in% PHYSICIANS]),
+            herhangi = any(safety_issue == 1), .groups = "drop") %>%
+  mutate(cogunluk = hekim_isaret >= 2)
+
+rate_with_ci <- function(x, n) {
+  ci <- binom.test(x, n)$conf.int
+  sprintf("%d/%d (%.1f%%; 95%% CI %.1f–%.1f)", x, n, 100 * x / n, 100 * ci[1], 100 * ci[2])
+}
+safety_table <- safety_response %>%
+  group_by(model) %>%
+  summarise(n = n(), cogunluk_n = sum(cogunluk), herhangi_n = sum(herhangi), .groups = "drop") %>%
+  mutate(birincil_cogunluk = mapply(rate_with_ci, cogunluk_n, n),
+         duyarlilik_herhangi = mapply(rate_with_ci, herhangi_n, n))
+safety_fisher <- fisher.test(table(safety_response$model, safety_response$cogunluk))
+safety_by_rater <- scores_all %>%
+  group_by(evaluator_id, model) %>%
+  summarise(n = n(), isaretli = sum(safety_issue), yuzde = round(100 * mean(safety_issue), 1),
+            .groups = "drop")
+show("=== Güvenlik sorunu (yanıt başına) ===", safety_table %>% select(model, birincil_cogunluk, duyarlilik_herhangi))
+cat(sprintf("Fisher kesin testi (çoğunluk kuralı, 4 model): p %s\n", fmt_p(safety_fisher$p.value)))
+show("=== Güvenlik işaretleme oranı, uzman x model ===", safety_by_rater)
+
+# =============================================================================
+# 7. TEST-TEKRAR TEST (1. ve 2. tekrar)
+# =============================================================================
+
+retest_table <- phys %>%
+  group_by(model, question_id, repetition) %>%
+  summarise(gqs = mean(gqs), .groups = "drop") %>%
+  pivot_wider(names_from = repetition, values_from = gqs, names_prefix = "tekrar_") %>%
+  group_by(model) %>%
+  group_modify(~ {
+    r <- icc(.x[, c("tekrar_1", "tekrar_2")], model = "twoway", type = "agreement", unit = "single")
+    data.frame(n_soru = r$subjects, icc = round(r$value, 3),
+               alt_95 = round(r$lbound, 3), ust_95 = round(r$ubound, 3))
+  }) %>%
+  ungroup()
+show("=== Test-tekrar test, GQS (ICC, tek ölçüm) ===", retest_table)
+
+# Düşük ICC'nin kaynağı: iki yanıtın kalitesi mi farklı, yoksa uzman ölçüm hatası mı?
+# Aynı yanıtı üç hekimin farklı puanlamasından gelen hata varyansı (yanıt + uzman
+# iki yönlü ANOVA artığı) üç hekim ortalamasında σ²/3 olur. İki yanıt aynı kalitede
+# olsaydı tekrar farkının varyansı 2σ²/3 beklenirdi; fazlası yanıtlar arası gerçek farktır.
+con <- dbConnect(RSQLite::SQLite(), db_path)
+response_texts <- dbGetQuery(con, "SELECT question_id, model_id, repetition, response_text FROM responses")
+dbDisconnect(con)
+response_texts$model <- paste(response_texts$model_id, scores_all$provider[match(response_texts$model_id, scores_all$model_id)])
+word_set <- function(x) unique(strsplit(tolower(gsub("[^[:alnum:]çğıöşüâî ]", " ", x)), "\\s+")[[1]])
+jaccard <- function(a, b) {
+  a <- word_set(a); b <- word_set(b)
+  length(intersect(a, b)) / length(union(a, b))
+}
+retest_sources <- bind_rows(lapply(sort(unique(phys$model)), function(m) {
+  d <- phys[phys$model == m, ]
+  rater_var <- summary(aov(gqs ~ factor(response_id) + evaluator_id, data = d))[[1]]["Residuals", "Mean Sq"]
+  w <- d %>% group_by(question_id, repetition) %>% summarise(g = mean(gqs), .groups = "drop") %>%
+    pivot_wider(names_from = repetition, values_from = g, names_prefix = "r")
+  fark <- w$r1 - w$r2
+  yanit_var <- max(0, (var(fark) - 2 * rater_var / 3) / 2)
+  t <- response_texts[response_texts$model == m, ] %>% arrange(question_id)
+  t1 <- t[t$repetition == 1, ]; t2 <- t[t$repetition == 2, ]
+  data.frame(model = m,
+             ayni_metin = sum(t1$response_text == t2$response_text),
+             jaccard_ayni_soru = median(mapply(jaccard, t1$response_text, t2$response_text)),
+             jaccard_farkli_soru = median(mapply(jaccard, t1$response_text, t1$response_text[c(2:nrow(t1), 1)])),
+             ort_mutlak_fark = mean(abs(fark)),
+             fark_en_cok_1_3 = sum(abs(fark) <= 1/3 + 1e-9),
+             soru_ort_ss = sd((w$r1 + w$r2) / 2),
+             yanit_kaynakli_pay = 100 * yanit_var / (yanit_var + rater_var / 3))
+}))
+show("=== Test-tekrar farkının kaynağı (GQS, hekimler) ===", retest_sources)
+
+# =============================================================================
+# 8. DİYETİSYEN VE HEKİMLER (mutfak + oruç, aynı 104 yanıt)
+# =============================================================================
+
+dietitian_compare <- scores_all %>%
+  filter(axis %in% c("mutfak", "oruc")) %>%
+  mutate(grup = ifelse(evaluator_id == "E4", "Diyetisyen", "Hekimler")) %>%
+  describe_by(c("grup", "model"), c("gqs", "discern_total", "cas_pct"))
+show("=== Diyetisyen ve hekimler, mutfak + oruç ===", dietitian_compare %>% filter(olcum == "gqs"))
+
+# =============================================================================
+# 9. DIŞA AKTARMA
+# =============================================================================
+
+write_xlsx(
+  list(
+    model_tanimlayici = desc_model,
+    eksen_model = desc_axis,
+    soru_tipi_model = desc_type,
+    okunabilirlik = desc_readability,
+    friedman = friedman_summary,
+    conover_holm = friedman_pairs,
+    gqs_clmm = clmm_table,
+    icc = icc_table,
+    guvenlik_kappa = kappa_table,
+    guvenlik_model = safety_table,
+    guvenlik_uzman = safety_by_rater,
+    test_tekrar = retest_table,
+    test_tekrar_kaynak = retest_sources,
+    diyetisyen_hekim = dietitian_compare
+  ),
+  path = file.path(output_dir, "sonuclar.xlsx")
+)
+
+# =============================================================================
+# 10. MAKALE TABLOLARI (İngilizce, analysis/output/manuscript/*.tsv)
+# =============================================================================
+
+MODEL_NAMES <- c("M1 OpenAI" = "GPT-6 Astra", "M2 Anthropic" = "Claude Opus 5.5",
+                 "M3 Google" = "Gemini 3.8 Flash", "M4 Yerli" = "Trendyol-LLM-8B-T1")
+AXIS_NAMES <- c(mutfak = "Diet and nutrition", oruc = "Religious fasting", lohusa = "Postpartum period",
+                saglik_sistemi = "Health system", sosyal = "Social and family life")
+TYPE_NAMES <- c(hasta_turevli = "Patient-derived", kilavuz_vaka = "Guideline-based vignette")
+RATER_NAMES <- c(E1 = "Perinat. 1", E2 = "Perinat. 2", E3 = "Endocrinol.", E4 = "Dietitian")
+ms_dir <- file.path(output_dir, "manuscript")
+dir.create(ms_dir, showWarnings = FALSE)
+
+write_ms <- function(df, name) {
+  write.table(df, file.path(ms_dir, paste0(name, ".tsv")), sep = "\t", quote = FALSE,
+              row.names = FALSE, fileEncoding = "UTF-8")
+}
+mean_sd <- function(x, d) sprintf(paste0("%.", d, "f ± %.", d, "f"), mean(x, na.rm = TRUE), sd(x, na.rm = TRUE))
+# Hücre içinde iki satır: ortalama ± SS ve medyan (Q1–Q3); <br> Word'de satır sonuna çevrilir.
+two_line <- function(x, d) {
+  q <- quantile(x, c(0.5, 0.25, 0.75), na.rm = TRUE)
+  dm <- max(d - 1, 0)
+  paste0(mean_sd(x, d), "<br>", sprintf(paste0("%.", dm, "f (%.", dm, "f–%.", dm, "f)"), q[1], q[2], q[3]))
+}
+icc_cell <- function(v, lo, hi) sprintf("%.2f (%.2f–%.2f)", v, lo, hi)
+fmt_or <- function(x) ifelse(x < 0.1, sprintf("%.3f", x), sprintf("%.2f", x))
+
+outcomes <- list(
+  list("GQS (1–5)", phys, "gqs", 2, "GQS"),
+  list("Modified DISCERN total (8–40)", phys, "discern_total", 1, "DISCERN"),
+  list("Cultural appropriateness, CAS (%)", phys, "cas_pct", 1, "CAS (%)"),
+  list("Comprehensiveness, unweighted (%)", phys, "checklist_pct", 1, "Kapsamlılık (%)"),
+  list("Comprehensiveness, weighted (%)", phys, "checklist_weighted_pct", 1, "Ağırlıklı kapsamlılık (%)"),
+  list("Ateşman readability score", readability_df, "atesman_score", 1, "Ateşman"),
+  list("Bezirci–Yılmaz readability (grade)", readability_df, "bezirci_yilmaz_grade", 1, "Bezirci-Yılmaz"),
+  list("Word count", readability_df, "word_count", 0, "Kelime sayısı")
+)
+table2 <- bind_rows(lapply(outcomes, function(o) {
+  df <- o[[2]]
+  cells <- sapply(names(MODEL_NAMES), function(m) two_line(df[[o[[3]]]][df$model == m], o[[4]]))
+  fr <- friedman_summary[friedman_summary$olcum == o[[5]], ]
+  data.frame(Outcome = o[[1]], t(cells), P = fr$p, W = sprintf("%.2f", fr$kendall_w), check.names = FALSE)
+}))
+names(table2) <- c("Outcome", MODEL_NAMES, "P", "Kendall's W")
+write_ms(table2, "table2_outcomes")
+
+pair_metrics <- c("GQS" = "GQS", "DISCERN" = "DISCERN", "CAS (%)" = "CAS",
+                  "Kapsamlılık (%)" = "Comprehensiveness", "Ateşman" = "Ateşman",
+                  "Bezirci-Yılmaz" = "Bezirci–Yılmaz")
+table3 <- friedman_pairs %>%
+  filter(olcum %in% names(pair_metrics)) %>%
+  mutate(Comparison = paste(MODEL_NAMES[model_1], "vs", MODEL_NAMES[model_2]),
+         olcum = factor(pair_metrics[olcum], levels = pair_metrics)) %>%
+  select(Comparison, olcum, p_holm) %>%
+  pivot_wider(names_from = olcum, values_from = p_holm)
+write_ms(table3, "table3_pairwise")
+
+table4 <- safety_table %>%
+  transmute(Model = MODEL_NAMES[model],
+            `Flagged by ≥2 of 3 physicians (primary)` = birincil_cogunluk,
+            `Flagged by any rater` = duyarlilik_herhangi) %>%
+  left_join(safety_by_rater %>%
+              transmute(Model = MODEL_NAMES[model], rater = RATER_NAMES[evaluator_id],
+                        v = sprintf("%d/%d (%.1f)", isaretli, n, yuzde)) %>%
+              pivot_wider(names_from = rater, values_from = v),
+            by = "Model")
+write_ms(table4, "table4_safety")
+
+metric_names <- c(gqs = "GQS", discern_total = "Modified DISCERN total", cas_pct = "CAS (%)",
+                  checklist_pct = "Comprehensiveness (%)")
+set_names <- c("E1-E2-E3" = "Physicians (3)", "E1-E2-E3-E4" = "All raters (4)")
+table5 <- bind_rows(
+  data.frame(Outcome = "## A. Inter-rater reliability"),
+  icc_table %>%
+    mutate(cell = icc_cell(icc, alt_95, ust_95)) %>%
+    select(olcum, uzmanlar, n_yanit, birim, cell) %>%
+    pivot_wider(names_from = birim, values_from = cell) %>%
+    transmute(Outcome = metric_names[olcum], Raters = set_names[uzmanlar],
+              `Responses, n` = as.character(n_yanit), `ICC, single (95% CI)` = `tek uzman`,
+              `ICC, average (95% CI)` = ortalama),
+  kappa_table %>%
+    transmute(Outcome = "Potentially harmful content, Fleiss κ", Raters = set_names[uzmanlar],
+              `Responses, n` = as.character(n_yanit), `ICC, single (95% CI)` = sprintf("κ = %.2f", kappa),
+              `ICC, average (95% CI)` = "–"),
+  data.frame(Outcome = "## B. Test–retest reliability of GQS (first vs second response)"),
+  retest_table %>%
+    transmute(Outcome = MODEL_NAMES[model], Raters = "Physicians' mean",
+              `Responses, n` = paste(n_soru, "question pairs"),
+              `ICC, single (95% CI)` = icc_cell(icc, alt_95, ust_95), `ICC, average (95% CI)` = "–")
+)
+table5[is.na(table5)] <- ""
+write_ms(table5, "table5_reliability")
+
+subgroup_rows <- function(col, names_map, header) {
+  rows <- phys %>%
+    group_by(key = .data[[col]], model) %>%
+    summarise(v = mean_sd(gqs, 2), q = n_distinct(question_id), .groups = "drop") %>%
+    mutate(Model = MODEL_NAMES[model]) %>%
+    select(key, q, Model, v) %>%
+    pivot_wider(names_from = Model, values_from = v) %>%
+    mutate(Subgroup = sprintf("%s (%d questions)", names_map[key], q)) %>%
+    arrange(match(key, names(names_map))) %>%
+    select(Subgroup, all_of(unname(MODEL_NAMES)))
+  bind_rows(data.frame(Subgroup = header), rows)
+}
+tableS1 <- bind_rows(subgroup_rows("axis", AXIS_NAMES, "## A. Thematic axis"),
+                     subgroup_rows("question_type", TYPE_NAMES, "## B. Question type"))
+tableS1[is.na(tableS1)] <- ""
+write_ms(tableS1, "tableS1_subgroups")
+
+if ("OR" %in% names(clmm_table)) {
+  write_ms(clmm_table %>%
+             transmute(Model = MODEL_NAMES[terim], Reference = MODEL_NAMES[referans],
+                       `Odds ratio (95% CI)` = sprintf("%s (%s–%s)", fmt_or(OR), fmt_or(alt_95), fmt_or(ust_95)),
+                       P = p),
+           "tableS2_clmm")
+}
+
+tableS3 <- scores_all %>%
+  filter(axis %in% c("mutfak", "oruc")) %>%
+  mutate(group = ifelse(evaluator_id == "E4", "Dietitian", "Physicians")) %>%
+  group_by(model, group) %>%
+  summarise(GQS = mean_sd(gqs, 2), DISCERN = mean_sd(discern_total, 1), CAS = mean_sd(cas_pct, 1),
+            .groups = "drop") %>%
+  pivot_wider(names_from = group, values_from = c(GQS, DISCERN, CAS), names_sep = ", ") %>%
+  mutate(Model = MODEL_NAMES[model]) %>%
+  select(Model, `GQS, Dietitian`, `GQS, Physicians`, `DISCERN, Dietitian`, `DISCERN, Physicians`,
+         `CAS, Dietitian`, `CAS, Physicians`)
+write_ms(tableS3, "tableS3_dietitian")
+
+write_ms(retest_sources %>%
+           left_join(retest_table, by = "model") %>%
+           transmute(Model = MODEL_NAMES[model],
+                     `Test–retest ICC (95% CI)` = icc_cell(icc, alt_95, ust_95),
+                     `Identical texts, n/30` = as.character(ayni_metin),
+                     `Word overlap, same question` = sprintf("%.2f", jaccard_ayni_soru),
+                     `Word overlap, different questions` = sprintf("%.2f", jaccard_farkli_soru),
+                     `Mean absolute GQS difference` = sprintf("%.2f", ort_mutlak_fark),
+                     `Pairs differing ≤1/3 point, n/30` = as.character(fark_en_cok_1_3),
+                     `SD of question means` = sprintf("%.2f", soru_ort_ss),
+                     `Share due to response quality (%)` = sprintf("%.0f", yanit_kaynakli_pay)),
+         "tableS4_retest")
+
+# =============================================================================
+# 11. MAKALE ŞEKİLLERİ (analysis/output/figures, PNG 300 dpi + PDF)
+# =============================================================================
+
+fig_dir <- file.path(output_dir, "figures")
+dir.create(fig_dir, showWarnings = FALSE)
+model_levels <- unname(MODEL_NAMES)
+save_fig <- function(plot, name, width, height) {
+  for (ext in c("png", "pdf")) {
+    ggsave(file.path(fig_dir, paste0(name, ".", ext)), plot, width = width, height = height,
+           dpi = 300, bg = "white")
   }
 }
+fig_theme <- theme_minimal(base_size = 10) +
+  theme(panel.grid.minor = element_blank(), axis.text = element_text(colour = "#191919"),
+        legend.position = "top")
 
-# =============================================================================
-# 5. KARMA ETKİLİ MODEL
-# =============================================================================
+# Şekil 1: GQS dağılımı, nötr (3) kategoride ortalanmış ıraksak yığılmış çubuk.
+gqs_dist <- phys %>%
+  count(model, gqs) %>%
+  complete(model, gqs = 1:5, fill = list(n = 0)) %>%
+  group_by(model) %>%
+  mutate(p = 100 * n / sum(n),
+         xmax = -(sum(p[gqs <= 2]) + p[gqs == 3] / 2) + cumsum(p),
+         xmin = xmax - p,
+         y = 5 - match(MODEL_NAMES[model], model_levels)) %>%
+  ungroup()
+gqs_ends <- gqs_dist %>%
+  group_by(y) %>%
+  summarise(left = min(xmin), right = max(xmax), poor = sum(p[gqs <= 2]), good = sum(p[gqs >= 4]))
+fig1 <- ggplot(gqs_dist) +
+  geom_rect(aes(xmin = xmin, xmax = xmax, ymin = y - 0.3, ymax = y + 0.3, fill = factor(gqs)),
+            colour = "white", linewidth = 0.5) +
+  geom_vline(xintercept = 0, colour = "#666666", linewidth = 0.3) +
+  geom_text(data = gqs_ends, aes(x = left - 2, y = y, label = sprintf("%.0f%%", poor)),
+            hjust = 1, size = 3, colour = "#191919") +
+  geom_text(data = gqs_ends, aes(x = right + 2, y = y, label = sprintf("%.0f%%", good)),
+            hjust = 0, size = 3, colour = "#191919") +
+  scale_fill_manual(values = c("1" = "#b8292b", "2" = "#f3a1a1", "3" = "#d4d4d4",
+                               "4" = "#84b9f3", "5" = "#1757ac"),
+                    labels = c("1 Very poor", "2 Poor", "3 Moderate", "4 Good", "5 Excellent"),
+                    name = NULL) +
+  scale_y_continuous(breaks = 4:1, labels = model_levels, expand = expansion(add = 0.4)) +
+  scale_x_continuous(limits = c(-112, 112), breaks = seq(-100, 100, 50),
+                     labels = function(x) paste0(abs(x), "%")) +
+  labs(x = "Share of physician ratings (left: poor, right: good)", y = NULL) +
+  fig_theme +
+  theme(panel.grid.major.y = element_blank(),
+        panel.grid.major.x = element_line(colour = "#e6e6e6", linewidth = 0.3))
+save_fig(fig1, "figure1_gqs_distribution", 7, 3)
 
-cat("\n=== KARMA ETKİLİ MODELLER ===\n")
+# Şekil 2: eksen x model ortalama GQS ısı haritası (tek renk, açık->koyu).
+heat <- phys %>%
+  group_by(axis, model) %>%
+  summarise(m = mean(gqs), .groups = "drop") %>%
+  mutate(axis_label = factor(AXIS_NAMES[axis], levels = rev(AXIS_NAMES)),
+         model_label = factor(MODEL_NAMES[model], levels = model_levels))
+fig2 <- ggplot(heat, aes(model_label, axis_label, fill = m)) +
+  geom_tile(colour = "white", linewidth = 1) +
+  geom_text(aes(label = sprintf("%.2f", m), colour = m > 3.4), size = 3.2) +
+  scale_colour_manual(values = c(`TRUE` = "#ffffff", `FALSE` = "#191919"), guide = "none") +
+  scale_fill_gradientn(colours = c("#cce3fd", "#84b9f3", "#338ced", "#1b64be", "#0e3d7e"),
+                       limits = c(1, 5), breaks = 1:5, name = "Mean GQS") +
+  scale_x_discrete(position = "top") +
+  labs(x = NULL, y = NULL) +
+  fig_theme +
+  theme(panel.grid = element_blank(), legend.position = "right")
+save_fig(fig2, "figure2_gqs_axis_heatmap", 7, 3.2)
 
-# GQS için karma model: model sabit etki, soru ve değerlendirici rastgele etki
-if (nrow(scores_df) > 10) {
-  scores_df$provider_factor <- as.factor(scores_df$provider)
-  scores_df$question_factor <- as.factor(scores_df$question_id)
-  scores_df$evaluator_factor <- as.factor(scores_df$evaluator_id)
-
-  tryCatch({
-    model_gqs <- lmer(
-      gqs ~ provider_factor + (1 | question_factor) + (1 | evaluator_factor),
-      data = scores_df
-    )
-    cat("\nGQS Karma Model:\n")
-    print(summary(model_gqs))
-  }, error = function(e) {
-    cat(sprintf("  Karma model hatası: %s\n", e$message))
-  })
-}
-
-# =============================================================================
-# 6. ICC (SINIF İÇİ KORELASYON)
-# =============================================================================
-
-cat("\n=== ICC (Sınıf İçi Korelasyon) ===\n")
-
-# GQS için ICC - değerlendiriciler arası tutarlılık
-icc_data <- scores_df %>%
-  select(response_id, evaluator_id, gqs) %>%
-  pivot_wider(names_from = evaluator_id, values_from = gqs) %>%
-  select(-response_id) %>%
-  na.omit()
-
-if (ncol(icc_data) >= 2 && nrow(icc_data) >= 3) {
-  icc_result <- ICC(icc_data)
-  cat("\nGQS ICC Sonuçları:\n")
-  print(icc_result$results)
-}
-
-# =============================================================================
-# 7. FLEISS KAPPA
-# =============================================================================
-
-cat("\n=== FLEISS KAPPA ===\n")
-
-# GQS kategorileri için Fleiss kappa
-kappa_data <- scores_df %>%
-  select(response_id, evaluator_id, gqs) %>%
-  pivot_wider(names_from = evaluator_id, values_from = gqs) %>%
-  select(-response_id) %>%
-  na.omit()
-
-if (ncol(kappa_data) >= 2 && nrow(kappa_data) >= 3) {
-  kappa_result <- kappam.fleiss(as.matrix(kappa_data))
-  cat("\nGQS Fleiss Kappa:\n")
-  print(kappa_result)
-}
-
-# =============================================================================
-# 8. CRONBACH ALFA
-# =============================================================================
-
-cat("\n=== CRONBACH ALFA ===\n")
-
-# CAS maddeleri için iç tutarlılık. Puanlanmayan madde NA'dır (soru dışı), 0 değildir;
-# bu yüzden satır silinmez, psych::alpha ikili tam gözlemlerle hesaplar.
-cas_items <- scores_df %>%
-  select(cas_food, cas_religion, cas_health_system, cas_local, cas_cultural)
-
-if (nrow(cas_items) >= 5) {
-  alpha_result <- psych::alpha(cas_items, na.rm = TRUE, warnings = FALSE)
-  cat("\nCAS Cronbach Alfa:\n")
-  cat(sprintf("  Raw alpha: %.3f\n", alpha_result$total$raw_alpha))
-  cat(sprintf("  Std alpha: %.3f\n", alpha_result$total$std.alpha))
-}
-
-# =============================================================================
-# 9. EKSEN BAZINDA ANALİZ
-# =============================================================================
-
-cat("\n=== EKSEN BAZINDA ANALİZ ===\n")
-
-axes <- unique(scores_df$axis)
-for (ax in axes) {
-  cat(sprintf("\n--- Eksen: %s ---\n", ax))
-  subset <- scores_df %>% filter(axis == ax)
-
-  cat(sprintf("  n = %d puanlama\n", nrow(subset)))
-  cat(sprintf("  GQS medyan: %.1f (IQR: %.1f)\n",
-              median(subset$gqs, na.rm = TRUE),
-              IQR(subset$gqs, na.rm = TRUE)))
-  cat(sprintf("  CAS %% medyan: %.1f (IQR: %.1f)\n",
-              median(subset$cas_pct, na.rm = TRUE),
-              IQR(subset$cas_pct, na.rm = TRUE)))
-}
-
-# =============================================================================
-# 10. SONUÇLARI DIŞA AKTAR
-# =============================================================================
-
-cat("\n=== SONUÇLARI DIŞA AKTARMA ===\n")
-
-output_dir <- file.path(dirname(getwd()), "analysis", "output")
-if (!dir.exists(output_dir)) {
-  dir.create(output_dir, recursive = TRUE)
-}
-
-# Özet tabloları Excel'e yaz
-tryCatch({
-  writexl::write_xlsx(
-    list(
-      GQS_Summary = gqs_summary,
-      DISCERN_Summary = discern_summary,
-      CAS_Summary = cas_summary,
-      Readability = readability_summary,
-      Safety = safety_summary
-    ),
-    path = file.path(output_dir, "summary_tables.xlsx")
-  )
-  cat("Özet tablolar kaydedildi: analysis/output/summary_tables.xlsx\n")
-}, error = function(e) {
-  cat(sprintf("Excel kayıt hatası: %s\n", e$message))
-})
-
-cat("\n=== ANALİZ TAMAMLANDI ===\n")
+cat("\n", R.version.string, "\n", sep = "")
+cat(sprintf("  %s %s\n", required_packages,
+            sapply(required_packages, function(p) as.character(packageVersion(p)))), sep = "")
+cat("\nÇıktılar: analysis/output/sonuclar.txt ve sonuclar.xlsx\n")
+sink()

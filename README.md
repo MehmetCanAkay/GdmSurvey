@@ -121,9 +121,24 @@ python -m src.query_runner --assign-codes --seed 2026
 # 5. Arayüz
 streamlit run app/scoring_app.py
 
-# 6. Puanlama bitince
-python -m src.export
+# 6. Puanlama bitince: canlı veritabanının donmuş kopyası (üzerine yazmaz, SHA-256 basar)
+python -m src.export --snapshot data/study_final.db
+
+# 7. Excel çıktıları donmuş kopyadan
+DATABASE_URL= GDM_DB_FILE=data/study_final.db python -m src.export --out exports/final-2026-12-19
+
+# 8. İstatistik (R 4.6, Homebrew: brew install r gmp mpfr cmake)
+Rscript analysis/results_analysis.R
 ```
+
+### Veri dondurma
+
+Puanlama 18 Aralık 2026'da bitti (E1–E3 240'ar, E4 104 puan; toplam 824). Veri 19 Aralık 2026'da Supabase'den `data/study_final.db` dosyasına donduruldu. Tüm analizler bu dosyadan yapılır; canlı veritabanında sonradan yapılan bir değişiklik sonuçlara girmez.
+
+- SHA-256: `83c12a64cb28a052de3d01ca32a592156bca483865d1bcb0e0fb7e03c63b5775`
+- Satırlar: 30 soru, 4 model, 240 yanıt, 240 okunabilirlik, 4 uzman, 824 puan
+
+Analiz kuralları (birincil hekim seti, güvenlik çoğunluk kuralı, testler) `analysis/results_analysis.R` başında yazılıdır ve analizden önce belirlenmiştir.
 
 Pilot ayrı bir veritabanına (`data/pilot.db`) yazılır; ana çalışmanın `study.db` dosyasını kirletmez. İlk pilot çalıştırmasında sorular, modeller ve uzmanlar bu dosyaya otomatik yüklenir. Pilot yanıtlarını arayüzde denemek için:
 

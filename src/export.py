@@ -5,12 +5,15 @@ Beş dosya üretilir: yanıtlar, geniş puan, uzun puan, okunabilirlik ve özet.
 Bu dosyalar model kimliği içerir; uzman arayüzüne girmez.
 """
 
+import argparse
+import hashlib
 import json
 from pathlib import Path
 
 import pandas as pd
+from sqlalchemy import func, select
 
-from src.database import ENGINE
+from src.database import ENGINE, Base, init_db, sqlite_engine
 from src.domain import CAS_ITEMS, DISCERN_ITEMS
 
 SCORE_VALUE_COLUMNS = [
@@ -216,11 +219,49 @@ def _read_sql(query: str) -> pd.DataFrame:
         return pd.DataFrame()
 
 
+def snapshot_sqlite(target: Path) -> dict[str, int]:
+    """
+    Bağlı veritabanının tüm tablolarını yeni bir SQLite dosyasına kopyalar.
+
+    Puanlama bittikten sonra analiz bu donmuş kopyadan yapılır; canlı veritabanında
+    sonradan yapılan bir düzeltme sonuçları değiştirmez. Satır sayıları kaynakla
+    tutmazsa hata verir. Var olan dosyanın üzerine yazmaz.
+    """
+    target = Path(target)
+    if target.exists():
+        raise FileExistsError(f"{target} zaten var; donmuş kopyanın üzerine yazılmaz.")
+    destination = sqlite_engine(target)
+    init_db(destination)
+    counts: dict[str, int] = {}
+    with ENGINE.connect() as source, destination.begin() as sink:
+        for table in Base.metadata.sorted_tables:
+            rows = [dict(row._mapping) for row in source.execute(select(table))]
+            if rows:
+                sink.execute(table.insert(), rows)
+            counts[table.name] = len(rows)
+    with destination.connect() as check:
+        for table in Base.metadata.sorted_tables:
+            copied = check.execute(select(func.count()).select_from(table)).scalar_one()
+            if copied != counts[table.name]:
+                raise RuntimeError(f"{table.name}: kaynak {counts[table.name]}, kopya {copied} satır")
+    destination.dispose()
+    return counts
+
+
 def main() -> None:
-    """Çıktıları exports/ klasörüne yazar."""
+    """Çıktıları yazar; --snapshot ile önce analiz için donmuş SQLite kopyası alır."""
     root = Path(__file__).resolve().parent.parent
-    written = export_all(root / "exports")
-    for path in written:
+    parser = argparse.ArgumentParser(description="Araştırmacı çıktıları")
+    parser.add_argument("--out", type=Path, default=root / "exports", help="Excel klasörü")
+    parser.add_argument("--snapshot", type=Path, help="Donmuş SQLite kopyasının yolu")
+    args = parser.parse_args()
+    if args.snapshot:
+        for table, count in snapshot_sqlite(args.snapshot).items():
+            print(f"{table}: {count} satır")
+        digest = hashlib.sha256(args.snapshot.read_bytes()).hexdigest()
+        print(f"SHA-256 {args.snapshot.name}: {digest}")
+        return
+    for path in export_all(args.out):
         print(path)
 
 

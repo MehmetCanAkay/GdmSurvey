@@ -396,6 +396,17 @@ for (tanim in c("birincil", "duyarlilik")) {
   show("  Kesin McNemar, Holm", data.frame(karsilastirma = paste(pairs[1, ], "-", pairs[2, ]),
                                          p_holm = signif(p.adjust(p_mc, "holm"), 3)))
 }
+# Her hekim tek başına: Trendyol ile ticari modeller, soru düzeyinde kesin McNemar (dokuz karşılaştırmada Holm)
+rater_mcnemar <- bind_rows(lapply(PHYSICIANS, function(e) {
+  x <- phys %>% filter(evaluator_id == e) %>% group_by(question_id, model) %>%
+    summarise(z = any(safety_issue == 1), .groups = "drop") %>% pivot_wider(names_from = model, values_from = z)
+  ty <- x[["M4 Yerli"]]
+  bind_rows(lapply(setdiff(sort(names(x)), c("question_id", "M4 Yerli")), function(m) data.frame(
+    hekim = e, ticari_model = m, trendyol_soru = sum(ty), ticari_soru = sum(x[[m]]),
+    p = binom.test(sum(ty & !x[[m]]), sum(ty != x[[m]]))$p.value)))
+}))
+rater_mcnemar$p_holm <- signif(p.adjust(rater_mcnemar$p, "holm"), 2); rater_mcnemar$p <- NULL
+show("=== Zarar işareti, her hekim ayrı (soru sayısı /30, kesin McNemar-Holm) ===", rater_mcnemar)
 show("=== Mutfak + oruç yanıtları, dört uzmandan en az birinin işaretlediği ===",
      scores_all %>% filter(axis %in% c("mutfak", "oruc")) %>%
        group_by(model, response_id) %>% summarise(i = any(safety_issue == 1), .groups = "drop") %>%

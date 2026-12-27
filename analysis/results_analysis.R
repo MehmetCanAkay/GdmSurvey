@@ -411,6 +411,13 @@ show("=== Mutfak + oruç yanıtları, dört uzmandan en az birinin işaretlediğ
      scores_all %>% filter(axis %in% c("mutfak", "oruc")) %>%
        group_by(model, response_id) %>% summarise(i = any(safety_issue == 1), .groups = "drop") %>%
        group_by(model) %>% summarise(n = n(), isaretli = sum(i)))
+# Yüksek genel puan zarar işaretini dışlıyor mu? Her işaret tek uzmandan geldiği için max() işaretleyenin GQS'idir.
+flagged_commercial <- commercial %>% group_by(response_id) %>% filter(any(safety_issue == 1)) %>%
+  summarise(isaret = sum(safety_issue), hekim_ort = mean(gqs[evaluator_id %in% PHYSICIANS]),
+            isaretleyen = max(gqs[safety_issue == 1]), .groups = "drop")
+stopifnot(all(flagged_commercial$isaret == 1))
+show("=== Ticari modellerde işaretlenen yanıtların GQS'i ===", flagged_commercial %>%
+       summarise(yanit = n(), hekim_ort_en_az_4 = sum(hekim_ort >= 4), isaretleyen_en_az_4 = sum(isaretleyen >= 4)))
 
 question_matrix <- function(df, metric) {
   w <- df %>% group_by(question_id, model) %>% summarise(v = mean(.data[[metric]]), .groups = "drop") %>%
